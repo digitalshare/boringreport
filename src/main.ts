@@ -1,4 +1,6 @@
 import { createWorker } from "tesseract.js";
+import { strToU8, zipSync } from "fflate";
+import { toPng } from "html-to-image";
 import "./style.css";
 
 type Layer = { top: number; bottom: number; description: string; group: string; pattern: string };
@@ -99,6 +101,7 @@ function render() {
       <div class="brand"><span class="brand-mark">B</span><div><strong>BoringReport</strong><small>KYTC-oriented field & lab reporting</small></div></div>
       <div class="top-actions">
         <button class="ghost" id="load-demo">Load example</button>
+        <button class="ghost" id="excel">Export Excel</button>
         <button class="primary" id="print">Export PDF</button>
       </div>
     </header>
@@ -282,6 +285,7 @@ function bindEvents() {
   document.querySelectorAll<HTMLButtonElement>("[data-remove-layer]").forEach(el => el.onclick = () => { state.layers.splice(Number(el.dataset.removeLayer),1); render(); });
   document.querySelectorAll<HTMLButtonElement>("[data-remove-sample]").forEach(el => el.onclick = () => { state.samples.splice(Number(el.dataset.removeSample),1); render(); });
   document.querySelectorAll<HTMLButtonElement>("[data-remove-sieve]").forEach(el => el.onclick = () => { state.sieve.splice(Number(el.dataset.removeSieve),1); render(); });
+  document.querySelector("#excel")?.addEventListener("click", exportExcel);
   document.querySelector("#print")?.addEventListener("click", () => window.print());
   document.querySelector("#load-demo")?.addEventListener("click", () => { state = structuredClone(defaults); activeTab = "project"; ocrText = ""; render(); });
   document.querySelector<HTMLInputElement>("#image-upload")?.addEventListener("change", async e => {
@@ -326,6 +330,183 @@ function parseOcr(text: string) {
       description, group: "", pattern: /SAND/i.test(description) ? "sand" : /GRAVEL/i.test(description) ? "gravel" : /ROCK|SHALE|LIMESTONE|BASALT/i.test(description) ? "rock" : /PAVEMENT/i.test(description) ? "pavement" : "clay"
     }));
   }
+}
+
+type ExcelCell = string | number;
+
+async function exportExcel() {
+  const button = document.querySelector<HTMLButtonElement>("#excel");
+  const report = document.querySelector<HTMLElement>(".report-page");
+  if (!report || !button) {
+    window.alert("The report preview is not available to export.");
+    return;
+  }
+  button.disabled = true;
+  button.textContent = "Exporting…";
+  try {
+    const imageUrl = await toPng(report, { backgroundColor: "#fff", pixelRatio: 2 });
+    const image = new Uint8Array(await (await fetch(imageUrl)).arrayBuffer());
+    downloadExcelWorkbook(image);
+  } catch (error) {
+    window.alert(`Could not export the Excel report: ${error instanceof Error ? error.message : "unknown error"}`);
+  } finally {
+    button.disabled = false;
+    button.textContent = "Export Excel";
+  }
+}
+
+function downloadExcelWorkbook(reportImage: Uint8Array) {
+  const project: ExcelCell[][] = [
+    ["Field", "Value"],
+    ["Report type", state.report === "boring" ? "Boring log" : "Grain-size report"],
+    ["Project", state.project],
+    ["Subtitle", state.subtitle],
+    ["Location", state.location],
+    ["File number", state.file],
+    ["Boring number", state.boring],
+    ["Surface elevation", state.elevation],
+    ["Depth to water", state.water],
+    ["Date completed", state.completed],
+    ["Date of drawing", state.drawingDate],
+    ["Project engineer", state.projectEngineer],
+    ["Field engineer", state.fieldEngineer],
+    ["Drafted by", state.draftedBy],
+    ["Total hole depth (ft)", state.holeDepth],
+    ["Figure", state.figure]
+  ];
+  const lithology: ExcelCell[][] = [
+    ["Top (ft)", "Bottom (ft)", "Description", "Geologic group / origin", "Pattern"],
+    ...state.layers.map(layer => [layer.top, layer.bottom, layer.description, layer.group, layer.pattern])
+  ];
+  const samples: ExcelCell[][] = [
+    ["Sample", "Top (ft)", "Bottom (ft)", "6-in. blows", "N-value", "Moisture (%)", "Dry density (pcf)", "Lab results"],
+    ...state.samples.map(sample => [
+      sample.number, sample.top, sample.bottom, sample.blows, sample.nValue,
+      sample.moisture, sample.density, sample.lab
+    ])
+  ];
+  const sieve: ExcelCell[][] = [
+    ["Sample summary", "Value"],
+    ["Sample ID", state.sampleId],
+    ["Depth (ft)", state.sampleDepth],
+    ["Classification", state.classification],
+    ["Moisture (%)", state.mc],
+    ["Liquid limit", state.ll],
+    ["Plastic limit", state.pl],
+    ["Plasticity index", state.pi],
+    ["Gravel (%)", state.gravel],
+    ["Sand (%)", state.sand],
+    ["Silt & clay (%)", state.fines],
+    [],
+    ["Opening (mm)", "Percent passing"],
+    ...state.sieve.map(point => [point.size, point.passing])
+  ];
+  const sheets = [
+    { name: "Project", rows: project, widths: [24, 48], headerRows: [0] },
+    { name: "Lithology", rows: lithology, widths: [12, 12, 48, 28, 16], headerRows: [0] },
+    { name: "Samples", rows: samples, widths: [12, 12, 12, 16, 12, 16, 20, 42], headerRows: [0] },
+    { name: "Sieve Data", rows: sieve, widths: [24, 48], headerRows: [0, 12] }
+  ];
+  const sheetNames = ["Report Layout", ...sheets.map(sheet => sheet.name)];
+  const files: Record<string, Uint8Array> = {
+    "[Content_Types].xml": xmlFile(contentTypesXml(sheetNames.length)),
+    "_rels/.rels": xmlFile(rootRelationshipsXml()),
+    "xl/workbook.xml": xmlFile(workbookXml(sheetNames)),
+    "xl/_rels/workbook.xml.rels": xmlFile(workbookRelationshipsXml(sheetNames.length)),
+    "xl/styles.xml": xmlFile(stylesXml()),
+    "xl/worksheets/sheet1.xml": xmlFile(layoutWorksheetXml()),
+    "xl/worksheets/_rels/sheet1.xml.rels": xmlFile(layoutWorksheetRelationshipsXml()),
+    "xl/drawings/drawing1.xml": xmlFile(reportDrawingXml()),
+    "xl/drawings/_rels/drawing1.xml.rels": xmlFile(reportDrawingRelationshipsXml()),
+    "xl/media/report.png": reportImage
+  };
+  sheets.forEach((sheet, index) => {
+    files[`xl/worksheets/sheet${index + 2}.xml`] = xmlFile(worksheetXml(sheet.rows, sheet.widths, sheet.headerRows));
+  });
+  const blob = new Blob([zipSync(files, { level: 6 })], {
+    type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+  });
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = `${safeFilename(state.file || state.project || "boring-report")}.xlsx`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 0);
+}
+
+const xmlFile = (xml: string) => strToU8(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>${xml}`);
+const xml = (value: unknown) => String(value ?? "")
+  .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "")
+  .replace(/[&<>"']/g, character => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;" })[character]!);
+const safeFilename = (value: string) => value.trim().replace(/[<>:"/\\|?*\u0000-\u001F]/g, "-").replace(/[.\s]+$/g, "") || "boring-report";
+
+function columnName(index: number) {
+  let name = "";
+  for (let value = index + 1; value > 0; value = Math.floor((value - 1) / 26)) {
+    name = String.fromCharCode(65 + (value - 1) % 26) + name;
+  }
+  return name;
+}
+
+function worksheetXml(rows: ExcelCell[][], widths: number[], headerRows: number[]) {
+  const sheetRows = rows.map((row, rowIndex) => {
+    const cells = row.map((value, columnIndex) => {
+      const reference = `${columnName(columnIndex)}${rowIndex + 1}`;
+      const style = headerRows.includes(rowIndex) ? ` s="1"` : "";
+      return typeof value === "number"
+        ? `<c r="${reference}"${style}><v>${value}</v></c>`
+        : `<c r="${reference}" t="inlineStr"${style}><is><t xml:space="preserve">${xml(value)}</t></is></c>`;
+    }).join("");
+    return `<row r="${rowIndex + 1}">${cells}</row>`;
+  }).join("");
+  const columns = widths.map((width, index) => `<col min="${index + 1}" max="${index + 1}" width="${width}" customWidth="1"/>`).join("");
+  return `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols>${columns}</cols><sheetData>${sheetRows}</sheetData></worksheet>`;
+}
+
+function workbookXml(names: string[]) {
+  const sheets = names.map((name, index) => `<sheet name="${xml(name)}" sheetId="${index + 1}" r:id="rId${index + 1}"/>`).join("");
+  return `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>${sheets}</sheets></workbook>`;
+}
+
+function workbookRelationshipsXml(sheetCount: number) {
+  const sheets = Array.from({ length: sheetCount }, (_, index) =>
+    `<Relationship Id="rId${index + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${index + 1}.xml"/>`
+  ).join("");
+  return `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheets}<Relationship Id="rId${sheetCount + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`;
+}
+
+function contentTypesXml(sheetCount: number) {
+  const sheets = Array.from({ length: sheetCount }, (_, index) =>
+    `<Override PartName="/xl/worksheets/sheet${index + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`
+  ).join("");
+  return `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/><Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>${sheets}</Types>`;
+}
+
+function rootRelationshipsXml() {
+  return `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`;
+}
+
+function stylesXml() {
+  return `<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFDCE6E1"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`;
+}
+
+function layoutWorksheetXml() {
+  const columns = Array.from({ length: 12 }, (_, index) => `<col min="${index + 1}" max="${index + 1}" width="9" customWidth="1"/>`).join("");
+  const rows = Array.from({ length: 71 }, (_, index) => `<row r="${index + 1}" ht="15" customHeight="1"/>`).join("");
+  return `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetPr><pageSetUpPr fitToPage="1"/></sheetPr><sheetViews><sheetView showGridLines="0" workbookViewId="0"/></sheetViews><cols>${columns}</cols><sheetData>${rows}</sheetData><pageMargins left="0" right="0" top="0" bottom="0" header="0" footer="0"/><pageSetup paperSize="1" orientation="portrait" fitToWidth="1" fitToHeight="1"/><drawing r:id="rId1"/></worksheet>`;
+}
+
+function layoutWorksheetRelationshipsXml() {
+  return `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/></Relationships>`;
+}
+
+function reportDrawingXml() {
+  const width = 816 * 9525;
+  const height = 1056 * 9525;
+  return `<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><xdr:oneCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:ext cx="${width}" cy="${height}"/><xdr:pic><xdr:nvPicPr><xdr:cNvPr id="1" name="Report preview"/><xdr:cNvPicPr><a:picLocks noChangeAspect="1"/></xdr:cNvPicPr></xdr:nvPicPr><xdr:blipFill><a:blip xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:embed="rId1"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${width}" cy="${height}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic><xdr:clientData/></xdr:oneCellAnchor></xdr:wsDr>`;
+}
+
+function reportDrawingRelationshipsXml() {
+  return `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/report.png"/></Relationships>`;
 }
 
 render();

@@ -1,7 +1,7 @@
 {
   "name": "boringreport",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -9,6 +9,8 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "fflate": "^0.8.3",
+    "html-to-image": "^1.11.13",
     "tesseract.js": "^6.0.1"
   },
   "devDependencies": {
